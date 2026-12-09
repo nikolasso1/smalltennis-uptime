@@ -36,36 +36,59 @@ jobs:
         shell: bash
         run: |
           set -u
-          fail=0
-          report=""
-          probe() {
-            local path="$1" expect="$2" code="" tmp body=""
+          UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36'
+          direct_ok=0; direct_report=""
+          ext_ok=0;    ext_report=""
+
+          probe_direct() {
+            local path="$1" expect="$2" code="" tmp
             tmp="$(mktemp)"
-            for attempt in 1 2 3; do
-              code=$(curl -sS --max-time 20 \
-                -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' \
-                -H 'User-Agent: smalltennis-uptime/1' -o "$tmp" -w '%{http_code}' \
-                "https://$SITE$path?nc=$(date +%s)-$attempt-$RANDOM" 2>/dev/null || echo 000)
+            for attempt in 1 2; do
+              code=$(curl -sS --max-time 20 --http1.1 \
+                -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' -H "User-Agent: $UA" \
+                -H 'Accept: text/html,application/json;q=0.9,*/*;q=0.8' \
+                -o "$tmp" -w '%{http_code}' \
+                "https://$SITE$path?nc=$(date +%s)-$attempt-$RANDOM" 2>/dev/null) || code=000
               if [ "$code" = "200" ] && { [ -z "$expect" ] || grep -qi -- "$expect" "$tmp"; }; then
-                rm -f "$tmp"
-                report="${report}${path} ok http=200"$'\n'
-                return 0
+                rm -f "$tmp"; return 0
               fi
-              sleep 15
+              sleep 8
             done
-            report="${report}${path} FAIL http=${code} bytes=$(wc -c <"$tmp" | tr -d ' ') head=$(head -c 90 "$tmp" | tr -d '\000' | tr '\n' ' ')"$'\n'
-            rm -f "$tmp"
-            return 1
+            direct_report="${direct_report}${path} http=${code} bytes=$(wc -c <"$tmp" | tr -d ' ')"$'\n'
+            rm -f "$tmp"; return 1
           }
-          probe "/" "smalltennis" || fail=1
-          probe "/deploy-version.txt" "" || fail=1
-          probe "/feeds/picklematch.php" "capturedAt" || fail=1
-          probe "/novosti/" "" || fail=1
-          printf '%s' "$report"
+          if probe_direct "/" "smalltennis" && probe_direct "/deploy-version.txt" "" \
+             && probe_direct "/feeds/picklematch.php" "capturedAt" && probe_direct "/novosti/" ""; then
+            direct_ok=1
+          fi
+
+          probe_ext() {
+            local path="$1" code="" tmp
+            tmp="$(mktemp)"
+            code=$(curl -sS --max-time 45 \
+              -H 'x-no-cache: true' -H 'Cache-Control: no-cache' -H 'x-respond-with: text' \
+              -o "$tmp" -w '%{http_code}' \
+              "https://r.jina.ai/https://$SITE$path?nc=$(date +%s)-$RANDOM" 2>/dev/null) || code=000
+            if [ "$code" = "200" ] && [ -s "$tmp" ]; then rm -f "$tmp"; return 0; fi
+            ext_report="${ext_report}${path} http=${code}"$'\n'
+            rm -f "$tmp"; return 1
+          }
+          if probe_ext "/deploy-version.txt" && probe_ext "/"; then ext_ok=1; fi
+
+          verdict="ok"
+          [ "$direct_ok" = "1" ] || verdict="blocked"
+          [ "$ext_ok" = "1" ] || verdict="down"
+
+          echo "direct_ok=$direct_ok ext_ok=$ext_ok verdict=$verdict"
+          [ -n "$direct_report" ] && printf 'прямая точка (раннер):\n%s' "$direct_report"
+          [ -n "$ext_report" ] && printf 'внешний рендер:\n%s' "$ext_report"
           {
-            echo "fail=$fail"
+            echo "verdict=$verdict"
             echo "details<<EOF"
-            printf '%s' "$report"
+            echo "прямая точка с раннера: $( [ "$direct_ok" = 1 ] && echo ok || echo недоступна )"
+            printf '%s' "$direct_report"
+            echo "внешний рендер: $( [ "$ext_ok" = 1 ] && echo ok || echo недоступен )"
+            printf '%s' "$ext_report"
             echo "EOF"
           } >>"$GITHUB_OUTPUT"
 
@@ -79,12 +102,12 @@ jobs:
           echo "open=$n" >>"$GITHUB_OUTPUT"
 
       - name: Уведомить о сбое
-        if: steps.probe.outputs.fail == '1'
+        if: steps.probe.outputs.verdict == 'down'
         shell: bash
         run: |
           set -eu
           details="${{ steps.probe.outputs.details }}"
-          msg="smalltennis.ru НЕ отвечает извне. Пробы: $(printf '%s' "$details" | tr '\n' '; ')"
+          msg="smalltennis.ru не отвечает ни с раннера, ни через внешний рендер. $(printf '%s' "$details" | tr '\n' '; ')"
           if [ "${{ steps.state.outputs.open }}" = "0" ]; then
             gh issue create --repo "$REPO" --label uptime-open \
               --title "smalltennis.ru недоступен $(date -u +%FT%TZ)" --body "$details"
@@ -95,8 +118,15 @@ jobs:
               --data-urlencode "chat_id=${TG_CHAT}" --data-urlencode "text=${msg}" || true
           fi
 
+      - name: Сайт жив, но адрес раннера фильтруется
+        if: steps.probe.outputs.verdict == 'blocked'
+        shell: bash
+        run: |
+          echo "Сайт отвечает через внешний рендер, а с адреса раннера — нет."
+          echo "Это фильтр по источнику, а не падение production: тревога не поднимается."
+
       - name: Уведомить о восстановлении
-        if: steps.probe.outputs.fail == '0' && steps.state.outputs.open != '0'
+        if: steps.probe.outputs.verdict == 'ok' && steps.state.outputs.open != '0'
         shell: bash
         run: |
           set -eu
