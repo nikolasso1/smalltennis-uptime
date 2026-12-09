@@ -1,0 +1,29 @@
+name: diag
+
+# Разовая диагностика канала: различает GET и POST до production с раннера.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: GET и POST
+        shell: bash
+        run: |
+          set -u
+          for m in GET POST; do
+            if [ "$m" = "GET" ]; then
+              code=$(curl -sS -m 25 -o /tmp/out -w '%{http_code}' "https://smalltennis.ru/deploy-version.txt?nc=$(date +%s)" 2>/dev/null || echo 000)
+            else
+              code=$(curl -sS -m 25 -o /tmp/out -w '%{http_code}' -X POST \
+                -H 'content-type: application/json' --data '{"ping":1}' \
+                "https://smalltennis.ru/feeds/picklematch.php" 2>/dev/null || echo 000)
+            fi
+            echo "$m code=$code bytes=$(wc -c </tmp/out | tr -d ' ') first90=$(head -c 90 /tmp/out | tr -d '\000\n')"
+          done
+          echo "egress=$(curl -sS -m 15 https://api.ipify.org 2>/dev/null || echo '?')"
