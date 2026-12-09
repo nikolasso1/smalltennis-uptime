@@ -1,10 +1,9 @@
 name: monitor
 
-# Независимый внешний сторож production. Работает на раннерах GitHub:
-# не зависит от Mac, МГТС, VPN и нашего VPS. Проверки прямые, с no-cache.
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    # Four checks per hour, away from the busiest start-of-hour slots.
+    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
     inputs:
       force_alert:
@@ -18,139 +17,29 @@ permissions:
 
 concurrency:
   group: monitor
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
-    env:
-      SITE: smalltennis.ru
-      TG_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-      TG_CHAT: ${{ secrets.TG_CHAT_ID }}
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      REPO: ${{ github.repository }}
+    timeout-minutes: 3
     steps:
-      - name: Проба production (прямая, без кеша)
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Проверить production и свежесть обоих фидов
         id: probe
+        run: python3 -B scripts/probe.py
+
+      - name: Уведомить только о смене состояния
         shell: bash
-        run: |
-          set -u
-          UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36'
-          direct_ok=0; direct_report=""
-          ext_ok=0;    ext_report=""
-
-          probe_direct() {
-            local path="$1" expect="$2" code="" tmp
-            tmp="$(mktemp)"
-            for attempt in 1 2; do
-              code=$(curl -sS --max-time 20 --http1.1 \
-                -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' -H "User-Agent: $UA" \
-                -H 'Accept: text/html,application/json;q=0.9,*/*;q=0.8' \
-                -o "$tmp" -w '%{http_code}' \
-                "https://$SITE$path?nc=$(date +%s)-$attempt-$RANDOM" 2>/dev/null) || code=000
-              if [ "$code" = "200" ] && { [ -z "$expect" ] || grep -qi -- "$expect" "$tmp"; }; then
-                rm -f "$tmp"; return 0
-              fi
-              sleep 8
-            done
-            direct_report="${direct_report}${path} http=${code} bytes=$(wc -c <"$tmp" | tr -d ' ')"$'\n'
-            rm -f "$tmp"; return 1
-          }
-          if probe_direct "/" "smalltennis" && probe_direct "/deploy-version.txt" "" \
-             && probe_direct "/feeds/picklematch.php" "capturedAt" && probe_direct "/novosti/" ""; then
-            direct_ok=1
-          fi
-
-          probe_ext() {
-            local path="$1" code="" tmp
-            tmp="$(mktemp)"
-            code=$(curl -sS --max-time 45 \
-              -H 'x-no-cache: true' -H 'Cache-Control: no-cache' -H 'x-respond-with: text' \
-              -o "$tmp" -w '%{http_code}' \
-              "https://r.jina.ai/https://$SITE$path?nc=$(date +%s)-$RANDOM" 2>/dev/null) || code=000
-            if [ "$code" = "200" ] && [ -s "$tmp" ]; then rm -f "$tmp"; return 0; fi
-            ext_report="${ext_report}${path} http=${code}"$'\n'
-            rm -f "$tmp"; return 1
-          }
-          if probe_ext "/deploy-version.txt" && probe_ext "/"; then ext_ok=1; fi
-
-          # Прямая точка — основная. Запасная нужна только чтобы отличить
-          # «наш адрес заблокирован» от «production реально недоступен».
-          verdict="ok"
-          if [ "$direct_ok" != "1" ]; then
-            if [ "$ext_ok" = "1" ]; then verdict="blocked"; else verdict="down"; fi
-          fi
-
-          echo "direct_ok=$direct_ok ext_ok=$ext_ok verdict=$verdict"
-          [ -n "$direct_report" ] && printf 'прямая точка (раннер):\n%s' "$direct_report"
-          [ -n "$ext_report" ] && printf 'внешний рендер:\n%s' "$ext_report"
-          {
-            echo "verdict=$verdict"
-            echo "details<<EOF"
-            echo "прямая точка с раннера: $( [ "$direct_ok" = 1 ] && echo ok || echo недоступна )"
-            printf '%s' "$direct_report"
-            echo "внешний рендер: $( [ "$ext_ok" = 1 ] && echo ok || echo недоступен )"
-            printf '%s' "$ext_report"
-            echo "EOF"
-          } >>"$GITHUB_OUTPUT"
-
-      - name: Есть ли открытая авария
-        id: state
-        if: always()
-        shell: bash
-        run: |
-          set -eu
-          n=$(gh issue list --repo "$REPO" --label uptime-open --state open --json number -q 'length' 2>/dev/null || echo 0)
-          echo "open=$n" >>"$GITHUB_OUTPUT"
-
-      - name: Уведомить о сбое
-        if: steps.probe.outputs.verdict == 'down'
-        shell: bash
-        run: |
-          set -eu
-          details="${{ steps.probe.outputs.details }}"
-          msg="smalltennis.ru не отвечает ни с раннера, ни через внешний рендер. $(printf '%s' "$details" | tr '\n' '; ')"
-          if [ "${{ steps.state.outputs.open }}" = "0" ]; then
-            gh issue create --repo "$REPO" --label uptime-open \
-              --title "smalltennis.ru недоступен $(date -u +%FT%TZ)" --body "$details"
-          fi
-          if [ -n "${TG_TOKEN:-}" ]; then
-            curl -sS --max-time 20 -o /dev/null \
-              "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
-              --data-urlencode "chat_id=${TG_CHAT}" --data-urlencode "text=${msg}" || true
-          fi
-
-      - name: Сайт жив, но адрес раннера фильтруется
-        if: steps.probe.outputs.verdict == 'blocked'
-        shell: bash
-        run: |
-          echo "Сайт отвечает через внешний рендер, а с адреса раннера — нет."
-          echo "Это фильтр по источнику, а не падение production: тревога не поднимается."
-
-      - name: Уведомить о восстановлении
-        if: steps.probe.outputs.verdict == 'ok' && steps.state.outputs.open != '0'
-        shell: bash
-        run: |
-          set -eu
-          for n in $(gh issue list --repo "$REPO" --label uptime-open --state open --json number -q '.[].number'); do
-            gh issue close "$n" --repo "$REPO" --comment "Пробы снова зелёные $(date -u +%FT%TZ)"
-          done
-          if [ -n "${TG_TOKEN:-}" ]; then
-            curl -sS --max-time 20 -o /dev/null \
-              "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
-              --data-urlencode "chat_id=${TG_CHAT}" \
-              --data-urlencode "text=smalltennis.ru снова отвечает извне: главная, версия, фид, novosti - 200 без кеша." || true
-          fi
-
-      - name: Тестовое уведомление
-        if: github.event_name == 'workflow_dispatch' && inputs.force_alert
-        shell: bash
-        run: |
-          set -eu
-          if [ -z "${TG_TOKEN:-}" ]; then echo "TG_TOKEN не задан"; exit 1; fi
-          curl -sS --max-time 20 -o /tmp/tg.json \
-            "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
-            --data-urlencode "chat_id=${TG_CHAT}" \
-            --data-urlencode "text=Тест внешнего сторожа smalltennis.ru: GitHub Actions -> Telegram. Канал оповещений работает."
-          python3 -c "import json,sys;d=json.load(open('/tmp/tg.json'));print('telegram ok=',d.get('ok'),'id=',(d.get('result') or {}).get('message_id'));sys.exit(0 if d.get('ok') else 1)"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TG_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT_ID }}
+          REPO: ${{ github.repository }}
+          STATE: ${{ steps.probe.outputs.state }}
+          DETAILS: ${{ steps.probe.outputs.details }}
+          FORCE_ALERT: ${{ github.event_name == 'workflow_dispatch' && inputs.force_alert }}
+        run: bash scripts/transition.sh
