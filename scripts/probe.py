@@ -16,6 +16,7 @@ ORIGIN = "https://smalltennis.ru"
 PAGES = {"/": "homepage", "/deploy-version.txt": "marker"}
 FEEDS = {"/feeds/picklematch.php": ("PickleMatch", 1000),
          "/feeds/external-events.php": ("ExternalEvents", 400)}
+CONTROL = "https://www.cloudflare.com/cdn-cgi/trace"
 MSK = timezone(timedelta(hours=3))
 PUBLISH_SLOTS = (9, 15, 21)
 PUBLISH_GRACE = timedelta(minutes=45)
@@ -132,25 +133,44 @@ def page_status(path, result):
     return {"state": "verified"} if parsed else {"state": "invalid", "reason": "unexpected_content"}
 
 
-def evaluate(results, now):
+def egress_control(runner=subprocess.run):
+    """Separate a runner-egress problem from an origin outage."""
+    try:
+        r = runner(["curl", "-q", "--proto", "=https", "--noproxy", "*", "--retry", "0",
+                    "--connect-timeout", "4", "--max-time", "8", "--silent", "--show-error",
+                    "--output", os.devnull, "--write-out", "%{http_code}", CONTROL],
+                   capture_output=True, check=False, timeout=10)
+        return r.returncode == 0 and r.stdout.decode("ascii").strip() == "200"
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return False
+
+
+def evaluate(results, now, control=True):
     pages = {name: page_status(path, results[path]) for path, name in PAGES.items()}
     feeds = {FEEDS[path][0]: feed_status(path, results[path], now) for path in FEEDS}
     availability = "verified" if all(x["state"] == "verified" for x in pages.values()) else "unverified"
     fingerprint = ":".join([availability, *(x["state"] for x in feeds.values())])
+    if not control:
+        # The runner could not reach a neutral host either: this run says
+        # nothing about the origin, so it must not count as evidence.
+        fingerprint = "vantage_blocked"
     return {"schema": "smalltennis-uptime-summary/v1", "source": "github_hosted_direct_https",
-            "observed_at": now.isoformat(), "availability": availability, "pages": pages, "feeds": feeds,
-            "state": fingerprint}
+            "observed_at": now.isoformat(), "egress": "ok" if control else "blocked",
+            "availability": availability, "pages": pages, "feeds": feeds, "state": fingerprint}
 
 
 def main():
     endpoints = [*PAGES, *FEEDS]
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = dict(zip(endpoints, pool.map(probe, endpoints)))
-    summary = evaluate(results, datetime.now(timezone.utc))
+    summary = evaluate(results, datetime.now(timezone.utc), egress_control())
     print(json.dumps(summary, ensure_ascii=False))
     if os.environ.get("GITHUB_OUTPUT"):
+        headline = (f"Production с GitHub-раннера: {summary['availability']}"
+                    if summary["egress"] == "ok" else
+                    "Выход GitHub-раннера заблокирован: вывод о production невозможен")
         details = "\n".join(
-            [f"Production с GitHub-раннера: {summary['availability']}"]
+            [headline]
             + [f"{name}: {rec['state']}" + (f" ({rec['reason']})" if "reason" in rec else "")
                for name, rec in summary["pages"].items()]
             + [f"{name}: {rec['state']}" + (f" (пропущено окон: {rec['missed']})" if "missed" in rec else "")

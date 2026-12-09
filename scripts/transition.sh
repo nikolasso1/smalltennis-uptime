@@ -4,6 +4,7 @@ set -euo pipefail
 label=uptime-open
 healthy=verified:fresh:fresh
 state_format='^(verified|unverified):(fresh|warning|critical|invalid|unverified):(fresh|warning|critical|invalid|unverified)$'
+[[ "$STATE" == "vantage_blocked" ]] ||
 [[ "$STATE" =~ $state_format ]] || { echo "Невалидный статус внешней пробы"; exit 1; }
 
 # If the issue store is unavailable, fail rather than treating it as empty
