@@ -46,16 +46,15 @@ jobs:
                 -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' \
                 -H 'User-Agent: smalltennis-uptime/1' -o "$tmp" -w '%{http_code}' \
                 "https://$SITE$path?nc=$(date +%s)-$attempt-$RANDOM" 2>/dev/null || echo 000)
-              body="$(head -c 400000 "$tmp" 2>/dev/null | tr -d '\000')"
-              if [ "$code" = "200" ] && { [ -z "$expect" ] || printf '%s' "$body" | grep -qi -- "$expect"; }; then
+              if [ "$code" = "200" ] && { [ -z "$expect" ] || grep -qi -- "$expect" "$tmp"; }; then
                 rm -f "$tmp"
                 report="${report}${path} ok http=200"$'\n'
                 return 0
               fi
               sleep 15
             done
+            report="${report}${path} FAIL http=${code} bytes=$(wc -c <"$tmp" | tr -d ' ') head=$(head -c 90 "$tmp" | tr -d '\000' | tr '\n' ' ')"$'\n'
             rm -f "$tmp"
-            report="${report}${path} FAIL http=${code}"$'\n'
             return 1
           }
           probe "/" "smalltennis" || fail=1
